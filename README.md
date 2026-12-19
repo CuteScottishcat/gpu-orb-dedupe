@@ -10,6 +10,8 @@ The project uses OpenCV's CUDA `cudafeatures2d` ORB implementation and adds:
 - BFMatcher Hamming matching with a ratio test
 - a small dependency-free RANSAC homography check
 - homography alignment followed by a **CUDA CIEDE2000 over every valid pixel**
+- optional foreground masks (`<sha>_mask.png`), warped and intersected with the
+  image alignment; the IS-Net GPU mask generator is in [segmentation/](segmentation/README.md)
 - batch `dedupe` and `bench` command-line modes with JSON output
 
 ## Benchmark
@@ -27,6 +29,8 @@ Measured on 2026-12-19 with:
 | CUDA ORB detection | 57.29 ms |
 | End-to-end GPU dedupe process (9 images, full-res CIEDE2000) | 449.5 ms |
 | End-to-end GPU dedupe process (14 images, full-res CIEDE2000) | 579.4 ms |
+| 14-image foreground-masked dedupe endpoint | 871 ms |
+| IS-Net GPU mask generation for 14 images | 2.148 s |
 
 The same-machine CUDA detection speedup was **2.16x**. The end-to-end process
 includes process startup, image loading, CUDA ORB, BFMatcher, RANSAC, CPU-side
@@ -36,6 +40,11 @@ On a 14-image real product set, the old 8x8 RGB gate dropped 8 images. The
 full-resolution CIEDE2000 path dropped 4 images, all of which were
 pixel-identical. The 4 images that the old gate incorrectly removed had mean
 CIEDE2000 values of roughly 15-27 and were preserved by the new path.
+
+With IS-Net foreground masks, the four identical pairs still dropped (mean
+CIEDE2000 about 0.001), and the preserved color-variant pairs had foreground
+mean values of roughly 9-14. The foreground-masked comparison used about
+120k-157k pixels per 800x800 pair instead of 640k all-pixel pixels.
 
 A reference CPU pipeline using Python/OpenCV measured roughly 919 ms detection
 plus 173 ms for 36 pair matches. Different machines and measurement scope mean
@@ -50,8 +59,11 @@ this is an order-of-magnitude reference, not a controlled benchmark.
    - at least 15 good matches
    - a 4-point RANSAC homography with 5 px reprojection error
    - at least 20 inliers and an inlier ratio of at least `0.50`
-4. A structurally confirmed pair is aligned with its homography and every
-   valid overlapping pixel is compared with CIEDE2000 on the GPU.
+4. A structurally confirmed pair is aligned with its homography. If optional
+   `<sha>_mask.png` files exist, both masks are aligned, intersected, erode by
+   one pixel, and only foreground overlap is compared; otherwise all valid
+   overlap is compared. Every selected pixel is scored with CIEDE2000 on the
+   GPU.
 5. The pair is treated as the same color only when both:
    - mean CIEDE2000 `<= 2.0`
    - p90 CIEDE2000 `<= 5.0`
@@ -123,6 +135,7 @@ is:
 
 ```text
 <cache_dir>/<sha256>.jpg
+<cache_dir>/<sha256>_mask.png     # optional foreground mask
 ```
 
 The command prints one JSON object:
@@ -171,11 +184,13 @@ deployment details and are intentionally not part of this core repository.
 
 ## Limitations and notes
 
-- ORB detection/description and CIEDE2000 are on the GPU; BFMatcher, RANSAC,
-  and the homography warp are CPU-side.
-- CIEDE2000 covers all valid overlapping pixels, including background. The
-  current implementation does not apply a foreground mask; background can
-  dilute or bias the statistics on white-background product images.
+- ORB detection/description, IS-Net inference, and CIEDE2000 are on the GPU;
+  BFMatcher, RANSAC, homography warping, and the IS-Net pre/post processing are
+  CPU-side. The IS-Net pre/post steps are a small fraction of its ~122 ms GPU
+  inference.
+- CIEDE2000 covers all valid overlapping pixels when no mask exists. When
+  foreground masks exist, only the warped/intersected/eroded foreground
+  overlap is compared.
 - The CLI loads images from a local cache. It is not an HTTP service by itself.
 - The default color thresholds (`mean <= 2.0`, `p90 <= 5.0`) are starting
   values for near-duplicate product images. They should be calibrated on

@@ -44,6 +44,7 @@ static const bool COLOR_DEBUG = []() {
 
 struct Feat {
     cv::Mat bgr;
+    cv::Mat mask;  // optional foreground mask, same size as bgr
     cv::Mat desc;
     std::vector<cv::KeyPoint> kp;
     std::string name;
@@ -128,8 +129,9 @@ static bool orbMatch(const Feat& a, const Feat& b, cv::Mat& H) {
     return inl >= MIN_INLIERS && ratio >= MIN_RATIO;
 }
 
-static bool gpuColorCheck(const cv::Mat& aBgr, const cv::Mat& bBgr, const cv::Mat& H,
-                          GpuDe2000Stats& stats, std::string& err) {
+static bool gpuColorCheck(const cv::Mat& aBgr, const cv::Mat& bBgr,
+                          const cv::Mat& maskA, const cv::Mat& maskB,
+                          const cv::Mat& H, GpuDe2000Stats& stats, std::string& err) {
     if (aBgr.empty() || bBgr.empty() || H.empty()) {
         err = "empty image/homography";
         return false;
@@ -146,11 +148,37 @@ static bool gpuColorCheck(const cv::Mat& aBgr, const cv::Mat& bBgr, const cv::Ma
     cv::Mat validWarped;
     cv::warpPerspective(valid, validWarped, Hinv, aBgr.size(), cv::INTER_NEAREST,
                         cv::BORDER_CONSTANT, cv::Scalar(0));
+
+    cv::Mat maskA8;
+    if (!maskA.empty() && maskA.size() == aBgr.size()) {
+        cv::threshold(maskA, maskA8, 127, 255, cv::THRESH_BINARY);
+    } else {
+        maskA8 = cv::Mat::ones(aBgr.size(), CV_8U) * 255;
+    }
+    cv::Mat maskB8;
+    if (!maskB.empty() && maskB.size() == bBgr.size()) {
+        cv::threshold(maskB, maskB8, 127, 255, cv::THRESH_BINARY);
+    } else {
+        maskB8 = cv::Mat::ones(bBgr.size(), CV_8U) * 255;
+    }
+    cv::Mat maskBWarped;
+    cv::warpPerspective(maskB8, maskBWarped, Hinv, aBgr.size(), cv::INTER_NEAREST,
+                        cv::BORDER_CONSTANT, cv::Scalar(0));
+    cv::Mat common;
+    cv::bitwise_and(maskA8, maskBWarped, common);
+    cv::bitwise_and(common, validWarped, common);
+    // Avoid the uncertain 1-2 px boundary of the foreground mask.
+    cv::erode(common, common, cv::Mat(), cv::Point(-1, -1), 1);
+
     const cv::Mat aC = aBgr.isContinuous() ? aBgr : aBgr.clone();
     const cv::Mat bC = warpedB.isContinuous() ? warpedB : warpedB.clone();
-    const cv::Mat mC = validWarped.isContinuous() ? validWarped : validWarped.clone();
+    const cv::Mat mC = common.isContinuous() ? common : common.clone();
     if (aC.type() != CV_8UC3 || bC.type() != CV_8UC3) {
         err = "expected CV_8UC3 BGR images";
+        return false;
+    }
+    if (cv::countNonZero(mC) == 0) {
+        err = "empty foreground overlap";
         return false;
     }
     char errbuf[512] = {0};
@@ -240,6 +268,7 @@ int main(int argc, char** argv) {
             if (!loadFeat(dir + "/" + h + ".jpg", h, f, gpu.get(), true, gpuOk, err)) {
                 std::cout << "{\"ok\":false,\"error\":\"" << err << "\"}\n"; return 1;
             }
+            f.mask = cv::imread(dir + "/" + h + "_mask.png", cv::IMREAD_GRAYSCALE);
             feats.push_back(std::move(f));
         }
         std::vector<int> kept, dropped;
@@ -252,7 +281,8 @@ int main(int argc, char** argv) {
                 if (!orbMatch(feats[i], feats[k], H)) continue;
                 GpuDe2000Stats st;
                 std::string cerr;
-                if (!gpuColorCheck(feats[i].bgr, feats[k].bgr, H, st, cerr)) {
+                if (!gpuColorCheck(feats[i].bgr, feats[k].bgr,
+                                   feats[i].mask, feats[k].mask, H, st, cerr)) {
                     std::cerr << "[color] " << feats[i].name << " vs " << feats[k].name
                               << ": " << cerr << "\n";
                     continue;
