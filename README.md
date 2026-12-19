@@ -7,9 +7,9 @@ image identifiers, so the same images are not uploaded a second time.
 
 The project uses OpenCV's CUDA `cudafeatures2d` ORB implementation and adds:
 
-- an 8x8 RGB color gate (configurable color variants are not treated as duplicates)
 - BFMatcher Hamming matching with a ratio test
 - a small dependency-free RANSAC homography check
+- homography alignment followed by a **CUDA CIEDE2000 over every valid pixel**
 - batch `dedupe` and `bench` command-line modes with JSON output
 
 ## Benchmark
@@ -25,11 +25,17 @@ Measured on 2026-12-19 with:
 | --- | ---: |
 | C++ CPU ORB detection | 123.85 ms |
 | CUDA ORB detection | 57.29 ms |
-| End-to-end GPU dedupe process (9 images) | 429.5 ms |
+| End-to-end GPU dedupe process (9 images, full-res CIEDE2000) | 449.5 ms |
+| End-to-end GPU dedupe process (14 images, full-res CIEDE2000) | 579.4 ms |
 
 The same-machine CUDA detection speedup was **2.16x**. The end-to-end process
-includes process startup, image loading, ORB extraction, color checks,
-BFMatcher matching, and RANSAC.
+includes process startup, image loading, CUDA ORB, BFMatcher, RANSAC, CPU-side
+homography warping, and GPU CIEDE2000 over all valid overlapping pixels.
+
+On a 14-image real product set, the old 8x8 RGB gate dropped 8 images. The
+full-resolution CIEDE2000 path dropped 4 images, all of which were
+pixel-identical. The 4 images that the old gate incorrectly removed had mean
+CIEDE2000 values of roughly 15-27 and were preserved by the new path.
 
 A reference CPU pipeline using Python/OpenCV measured roughly 919 ms detection
 plus 173 ms for 36 pair matches. Different machines and measurement scope mean
@@ -39,16 +45,27 @@ this is an order-of-magnitude reference, not a controlled benchmark.
 
 1. Each input image is decoded and converted to grayscale.
 2. A CUDA `cv::cuda::ORB` object extracts up to 600 keypoints and descriptors.
-3. A pair is rejected unless its 8x8 RGB mean absolute difference is `<= 5.0`.
-4. Remaining pairs are checked with:
+3. Candidate pairs are checked with:
    - Hamming distance and a `0.75` ratio test
    - at least 15 good matches
    - a 4-point RANSAC homography with 5 px reprojection error
    - at least 20 inliers and an inlier ratio of at least `0.50`
-5. Later duplicates are reported as dropped. The caller keeps at least three
+4. A structurally confirmed pair is aligned with its homography and every
+   valid overlapping pixel is compared with CIEDE2000 on the GPU.
+5. The pair is treated as the same color only when both:
+   - mean CIEDE2000 `<= 2.0`
+   - p90 CIEDE2000 `<= 5.0`
+6. Later duplicates are reported as dropped. The caller keeps at least three
    main images if the input already had at least three.
 
-There is no perceptual hash in this project.
+The thresholds can be overridden without rebuilding:
+
+```text
+ORB_DE2000_MEAN_TH=2.0
+ORB_DE2000_P90_TH=5.0
+```
+
+There is no perceptual hash and no 8x8 color signature in this project.
 
 ## Build
 
@@ -77,7 +94,7 @@ cmake --build build --config Release
 On Windows, use the matching configuration:
 
 ```powershell
-cmake -S . -B build -DOpenCV_DIR=D:/opencv_cuda
+cmake -S . -B build -DOpenCV_DIR=D:/opencv_cuda -DCMAKE_CUDA_ARCHITECTURES=75
 cmake --build build --config Release
 ```
 
@@ -114,7 +131,12 @@ The command prints one JSON object:
 {
   "ok": true,
   "dropped": [
-    {"drop": "lowercase-sha256"}
+    {
+      "drop": "lowercase-sha256",
+      "mean": 0.0012,
+      "p90": 0.125,
+      "pixels": 640000
+    }
   ]
 }
 ```
@@ -149,14 +171,15 @@ deployment details and are intentionally not part of this core repository.
 
 ## Limitations and notes
 
-- ORB detection/description is on the GPU; BFMatcher and RANSAC are currently
-  CPU-side. This keeps the code portable while the expensive feature extraction
-  uses CUDA.
+- ORB detection/description and CIEDE2000 are on the GPU; BFMatcher, RANSAC,
+  and the homography warp are CPU-side.
+- CIEDE2000 covers all valid overlapping pixels, including background. The
+  current implementation does not apply a foreground mask; background can
+  dilute or bias the statistics on white-background product images.
 - The CLI loads images from a local cache. It is not an HTTP service by itself.
-- The thresholds are tuned for near-duplicate product images. They are
-  compile-time constants in `src/orb_gpu_dedupe.cpp` and should be evaluated on
-  your own data before production use.
-- The color gate is a simple RGB mean absolute difference, not CIEDE2000.
+- The default color thresholds (`mean <= 2.0`, `p90 <= 5.0`) are starting
+  values for near-duplicate product images. They should be calibrated on
+  labelled same-color and color-variant pairs before production use.
 - The project does not ship any product listings, cookies, client keys, private
   endpoints, or user images.
 

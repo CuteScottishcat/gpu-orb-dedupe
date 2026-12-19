@@ -5,6 +5,7 @@
 #include <opencv2/features2d.hpp>
 #include <opencv2/cudafeatures2d.hpp>
 #include <opencv2/cudaarithm.hpp>
+#include "de2000.cuh"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -17,34 +18,36 @@
 #include <vector>
 
 static const int NF = 600;
-static const double COLOR_TH = 5.0;
 static const int MIN_GOOD = 15;
 static const int MIN_INLIERS = 20;
 static const double MIN_RATIO = 0.50;
 
+static double env_double(const char* name, double fallback) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return fallback;
+    try {
+        return std::stod(s);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+// Full-resolution CIEDE2000 decision thresholds. These are intentionally
+// configurable so they can be calibrated against labelled same-color and
+// color-variant pairs without rebuilding.
+static const double COLOR_MEAN_TH = env_double("ORB_DE2000_MEAN_TH", 2.0);
+static const double COLOR_P90_TH = env_double("ORB_DE2000_P90_TH", 5.0);
+static const bool COLOR_DEBUG = []() {
+    const char* s = std::getenv("ORB_DE2000_DEBUG");
+    return s && *s && std::string(s) != "0";
+}();
+
 struct Feat {
-    cv::Mat gray;
+    cv::Mat bgr;
     cv::Mat desc;
     std::vector<cv::KeyPoint> kp;
-    cv::Mat color;
     std::string name;
 };
-
-static cv::Mat makeColor(const cv::Mat& bgr) {
-    cv::Mat small;
-    cv::resize(bgr, small, cv::Size(8, 8), 0, 0, cv::INTER_AREA);
-    cv::Mat rgb;
-    cv::cvtColor(small, rgb, cv::COLOR_BGR2RGB);
-    return rgb.reshape(1, 1).clone();
-}
-
-static double colorDist(const cv::Mat& a, const cv::Mat& b) {
-    if (a.empty() || b.empty() || a.total() != b.total()) return 255.0;
-    cv::Mat d;
-    cv::absdiff(a, b, d);
-    cv::Scalar m = cv::mean(d);
-    return (m[0] + m[1] + m[2]) / 3.0;
-}
 
 static cv::Ptr<cv::cuda::ORB> makeGpuOrb() {
     return cv::cuda::ORB::create(NF, 1.2f, 8, 31, 0, 2, cv::ORB::HARRIS_SCORE, 31, 12, false);
@@ -54,11 +57,14 @@ static cv::Ptr<cv::ORB> makeCpuOrb() {
     return cv::ORB::create(NF, 1.2f, 8, 31, 0, 2, cv::ORB::HARRIS_SCORE, 31, 12);
 }
 
-static int ransacHomographyInliers(const std::vector<cv::Point2f>& a, const std::vector<cv::Point2f>& b) {
+static int ransacHomographyInliers(const std::vector<cv::Point2f>& a,
+                                   const std::vector<cv::Point2f>& b,
+                                   cv::Mat* outH = nullptr) {
     const int n = (int)a.size();
     if (n < 4 || b.size() != a.size()) return 0;
     cv::RNG rng(0x5eed1234);
     int best = 0;
+    cv::Mat bestH;
     std::vector<int> idx(n);
     for (int i = 0; i < n; ++i) idx[i] = i;
     for (int it = 0; it < 60; ++it) {
@@ -91,12 +97,18 @@ static int ransacHomographyInliers(const std::vector<cv::Point2f>& a, const std:
             double dx = u - b[i].x, dy = v - b[i].y;
             if (dx * dx + dy * dy <= 25.0) ++inl;
         }
-        if (inl > best) best = inl;
+        if (inl > best) {
+            best = inl;
+            bestH = (cv::Mat_<double>(3, 3) << h00, h01, h02,
+                                                h10, h11, h12,
+                                                h20, h21, 1.0);
+        }
     }
+    if (outH) *outH = bestH;
     return best;
 }
 
-static bool orbConfirm(const Feat& a, const Feat& b) {
+static bool orbMatch(const Feat& a, const Feat& b, cv::Mat& H) {
     if (a.desc.empty() || b.desc.empty() || a.kp.size() < 4 || b.kp.size() < 4) return false;
     cv::BFMatcher bf(cv::NORM_HAMMING, false);
     std::vector<std::vector<cv::DMatch>> knn;
@@ -111,9 +123,44 @@ static bool orbConfirm(const Feat& a, const Feat& b) {
         pa.push_back(a.kp[m.queryIdx].pt);
         pb.push_back(b.kp[m.trainIdx].pt);
     }
-    int inl = ransacHomographyInliers(pa, pb);
+    int inl = ransacHomographyInliers(pa, pb, &H);
     double ratio = (double)inl / (double)good.size();
     return inl >= MIN_INLIERS && ratio >= MIN_RATIO;
+}
+
+static bool gpuColorCheck(const cv::Mat& aBgr, const cv::Mat& bBgr, const cv::Mat& H,
+                          GpuDe2000Stats& stats, std::string& err) {
+    if (aBgr.empty() || bBgr.empty() || H.empty()) {
+        err = "empty image/homography";
+        return false;
+    }
+    cv::Mat Hinv;
+    if (cv::invert(H, Hinv, cv::DECOMP_SVD) == 0.0) {
+        err = "homography is not invertible";
+        return false;
+    }
+    cv::Mat warpedB;
+    cv::warpPerspective(bBgr, warpedB, Hinv, aBgr.size(), cv::INTER_LINEAR,
+                        cv::BORDER_CONSTANT, cv::Scalar(0, 0, 0));
+    cv::Mat valid = cv::Mat::ones(bBgr.size(), CV_8U);
+    cv::Mat validWarped;
+    cv::warpPerspective(valid, validWarped, Hinv, aBgr.size(), cv::INTER_NEAREST,
+                        cv::BORDER_CONSTANT, cv::Scalar(0));
+    const cv::Mat aC = aBgr.isContinuous() ? aBgr : aBgr.clone();
+    const cv::Mat bC = warpedB.isContinuous() ? warpedB : warpedB.clone();
+    const cv::Mat mC = validWarped.isContinuous() ? validWarped : validWarped.clone();
+    if (aC.type() != CV_8UC3 || bC.type() != CV_8UC3) {
+        err = "expected CV_8UC3 BGR images";
+        return false;
+    }
+    char errbuf[512] = {0};
+    int rc = gpu_de2000_stats(aC.data, bC.data, mC.data,
+                              aC.cols, aC.rows, &stats, errbuf, (int)sizeof(errbuf));
+    if (rc != 0) {
+        err = errbuf;
+        return false;
+    }
+    return true;
 }
 
 static bool loadFeat(const std::string& path, const std::string& name, Feat& out, cv::cuda::ORB* gpuOrb, bool useGpu, bool& gpuOk, std::string& err) {
@@ -121,7 +168,7 @@ static bool loadFeat(const std::string& path, const std::string& name, Feat& out
     if (bgr.empty()) { err = "imread failed: " + path; return false; }
     cv::Mat gray;
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    out.name = name; out.gray = gray; out.color = makeColor(bgr);
+    out.name = name; out.bgr = bgr;
     try {
         if (useGpu) {
             if (!gpuOrb) throw std::runtime_error("no gpu orb");
@@ -196,20 +243,47 @@ int main(int argc, char** argv) {
             feats.push_back(std::move(f));
         }
         std::vector<int> kept, dropped;
-        std::vector<std::string> reasons;
+        std::vector<GpuDe2000Stats> dropped_stats;
         for (int i = 0; i < (int)feats.size(); ++i) {
-            bool dup = false; int keepIdx = -1; std::string reason;
+            bool dup = false;
+            GpuDe2000Stats chosen;
             for (int k : kept) {
-                double cd = colorDist(feats[i].color, feats[k].color);
-                if (cd <= COLOR_TH && orbConfirm(feats[i], feats[k])) {
-                    dup = true; keepIdx = k; reason = "orb,color=" + std::to_string(cd); break;
+                cv::Mat H;
+                if (!orbMatch(feats[i], feats[k], H)) continue;
+                GpuDe2000Stats st;
+                std::string cerr;
+                if (!gpuColorCheck(feats[i].bgr, feats[k].bgr, H, st, cerr)) {
+                    std::cerr << "[color] " << feats[i].name << " vs " << feats[k].name
+                              << ": " << cerr << "\n";
+                    continue;
+                }
+                if (COLOR_DEBUG) {
+                    std::cerr << "[de2000] " << feats[i].name << " vs " << feats[k].name
+                              << " mean=" << st.mean << " p90=" << st.p90
+                              << " pixels=" << st.pixels << "\n";
+                }
+                if (st.mean <= COLOR_MEAN_TH && st.p90 <= COLOR_P90_TH) {
+                    dup = true;
+                    chosen = st;
+                    break;
                 }
             }
-            if (dup) { dropped.push_back(i); reasons.push_back(reason); }
-            else kept.push_back(i);
+            if (dup) {
+                dropped.push_back(i);
+                dropped_stats.push_back(chosen);
+            } else {
+                kept.push_back(i);
+            }
         }
         std::cout << "{\"ok\":true,\"dropped\":[";
-        for (size_t x = 0; x < dropped.size(); ++x) { if (x) std::cout << ","; std::cout << "{\"drop\":\"" << feats[dropped[x]].name << "\"}"; }
+        for (size_t x = 0; x < dropped.size(); ++x) {
+            if (x) std::cout << ",";
+            const GpuDe2000Stats& s = dropped_stats[x];
+            std::cout << "{\"drop\":\"" << feats[dropped[x]].name
+                      << "\",\"mean\":" << s.mean
+                      << ",\"p90\":" << s.p90
+                      << ",\"pixels\":" << s.pixels << "}";
+        }
         std::cout << "]}\n";
         return 0;
     }
